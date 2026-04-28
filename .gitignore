@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual env
+.venv/
+venv/
+ENV/
+env/
+.env
+
+# PyInstaller / build
+build/
+dist/
+*.spec
+*.exe
+*.manifest
+
+# Distribution / packaging
+*.egg-info/
+*.egg
+
+# IDEs and editors
+.vscode/
+.idea/
+*.suo
+*.user
+*.sln
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
