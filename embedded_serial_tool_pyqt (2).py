@@ -22,6 +22,7 @@ Embedded Serial Tool - PyQt6 功能完整版
 from __future__ import annotations
 
 import binascii
+import codecs
 import csv
 import html
 import json
@@ -424,12 +425,81 @@ def bytes_to_hex(data: bytes, max_len: Optional[int] = None) -> str:
     return text
 
 
+def decode_serial_text(data: bytes) -> str:
+    if not data:
+        return ""
+
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", errors="replace")
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+
+    if len(data) >= 4:
+        even = data[0::2]
+        odd = data[1::2]
+        even_nul = even.count(0) / max(1, len(even))
+        odd_nul = odd.count(0) / max(1, len(odd))
+        if odd_nul >= 0.35 and even_nul <= 0.08:
+            return data.decode("utf-16-le", errors="replace")
+        if even_nul >= 0.35 and odd_nul <= 0.08:
+            return data.decode("utf-16-be", errors="replace")
+
+    utf8_text = data.decode("utf-8", errors="replace")
+    gb_text = data.decode("gb18030", errors="replace")
+    if gb_text.count("\ufffd") < utf8_text.count("\ufffd"):
+        return gb_text
+    return utf8_text
+
+
+def is_utf16_like(data: bytes) -> bool:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    if len(data) < 4:
+        return False
+    even = data[0::2]
+    odd = data[1::2]
+    even_nul = even.count(0) / max(1, len(even))
+    odd_nul = odd.count(0) / max(1, len(odd))
+    return (odd_nul >= 0.35 and even_nul <= 0.08) or (even_nul >= 0.35 and odd_nul <= 0.08)
+
+
+def decode_utf8_stream(decoder: object, data: bytes) -> str:
+    try:
+        return str(decoder.decode(data, final=False))
+    except Exception:
+        return decode_serial_text(data)
+
+
+def invalid_utf8_ratio(data: bytes) -> float:
+    if not data:
+        return 0.0
+    text = data.decode("utf-8", errors="replace")
+    return text.count("\ufffd") / max(1, len(text))
+
+
+def escape_serial_text(text: str) -> str:
+    return (
+        text.replace("\0", "\\0")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+
+
 def bytes_to_ascii(data: bytes, max_len: Optional[int] = None) -> str:
     body = data if max_len is None else data[:max_len]
-    text = body.decode("utf-8", errors="replace")
-    text = text.replace("\r", "\\r").replace("\n", "\\n")
+    text = escape_serial_text(decode_serial_text(body))
     if max_len is not None and len(data) > max_len:
         text += f" ... (+{len(data) - max_len}B)"
+    return text
+
+
+def bytes_to_log_text(data: bytes, max_len: Optional[int] = None, decoded_text: Optional[str] = None) -> str:
+    text = escape_serial_text(decoded_text if decoded_text is not None else decode_serial_text(data if max_len is None else data[:max_len]))
+    if max_len is not None and len(data) > max_len:
+        text += f" ... (+{len(data) - max_len}B)"
+    if invalid_utf8_ratio(data) >= 0.18:
+        text += f"    [HEX {bytes_to_hex(data, 80)}]"
     return text
 
 
@@ -491,15 +561,19 @@ def calc_crc(name: str, data: bytes) -> int:
 
 
 def extract_numbers_from_ascii(data: bytes) -> List[float]:
-    text = data.decode("utf-8", errors="ignore")
+    text = decode_serial_text(data)
     return [float(x) for x in re.findall(r"[-+]?\d+(?:\.\d+)?", text)]
 
 
 def is_probably_printable(data: bytes) -> bool:
     if not data:
         return True
-    printable = sum(1 for b in data if b in (9, 10, 13) or 32 <= b <= 126)
-    return printable / len(data) > 0.82
+    text = decode_serial_text(data)
+    if not text:
+        return False
+    useful = sum(1 for ch in text if ch in "\r\n\t" or ch.isprintable())
+    bad = text.count("\ufffd")
+    return useful / len(text) > 0.82 and bad / len(text) <= 0.1
 
 
 def make_simple_frame(frame_type: int, seq: int, payload: bytes) -> bytes:
@@ -534,6 +608,7 @@ class LogRecord:
     message: str = ""
     level: str = "INFO"
     session_id: str = ""
+    decoded_text: str = ""
 
 
 @dataclass
@@ -561,6 +636,7 @@ class SerialSession:
     last_tx_rate: int = 0
     last_rx_rate: int = 0
     log: Deque[LogRecord] = field(default_factory=lambda: deque(maxlen=2500))
+    rx_text_decoder: object = field(default_factory=lambda: codecs.getincrementaldecoder("utf-8")("replace"))
 
     @property
     def elapsed_text(self) -> str:
@@ -1123,7 +1199,7 @@ class PacketAnalysisPage(QWidget):
         self.table.scrollToBottom()
 
     def analyze_packet(self, data: bytes, forced_type: Optional[str] = None) -> Tuple[str, str]:
-        text = data.decode("utf-8", errors="ignore").strip()
+        text = decode_serial_text(data).strip()
         if forced_type == "JSON" or (text.startswith("{") and text.endswith("}")):
             try:
                 obj = json.loads(text)
@@ -1170,7 +1246,7 @@ class PacketAnalysisPage(QWidget):
             bytes_to_hex(bytes(data)),
             "",
             "ASCII:",
-            data.decode("utf-8", errors="replace"),
+            decode_serial_text(bytes(data)),
         ]
         self.detail.setPlainText("\n".join(lines))
 
@@ -1824,8 +1900,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Embedded Serial Tool")
         # 默认窗口尺寸（调整为用户提供的截图大小）
-        self.setMinimumSize(1365, 768)
-        self.resize(1365, 768)
+        self._apply_initial_window_size()
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
@@ -1957,7 +2032,9 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         frame = QFrame()
         frame.setObjectName("Card")
-        frame.setFixedWidth(250)
+        frame.setMinimumWidth(210)
+        frame.setMaximumWidth(270)
+        frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
@@ -2126,7 +2203,9 @@ class MainWindow(QMainWindow):
     def _build_right_tools(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("Card")
-        panel.setFixedWidth(335)
+        panel.setMinimumWidth(280)
+        panel.setMaximumWidth(360)
+        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
@@ -2537,6 +2616,7 @@ class MainWindow(QMainWindow):
             serial.setDataBits({5: QSerialPort.DataBits.Data5, 6: QSerialPort.DataBits.Data6, 7: QSerialPort.DataBits.Data7, 8: QSerialPort.DataBits.Data8}.get(session.data_bits, QSerialPort.DataBits.Data8))
             serial.setStopBits({"1": QSerialPort.StopBits.OneStop, "1.5": QSerialPort.StopBits.OneAndHalfStop, "2": QSerialPort.StopBits.TwoStop}.get(session.stop_bits, QSerialPort.StopBits.OneStop))
             serial.setParity({"None": QSerialPort.Parity.NoParity, "Even": QSerialPort.Parity.EvenParity, "Odd": QSerialPort.Parity.OddParity, "Mark": QSerialPort.Parity.MarkParity, "Space": QSerialPort.Parity.SpaceParity}.get(session.parity, QSerialPort.Parity.NoParity))
+            serial.setFlowControl(QSerialPort.FlowControl.NoFlowControl)
         except Exception:
             pass
         serial.readyRead.connect(lambda sid=session.id: self.read_serial_data(sid))
@@ -2551,6 +2631,7 @@ class MainWindow(QMainWindow):
         session.serial = serial
         session.connected = True
         session.connected_at = time.time()
+        session.rx_text_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.append_log(session.id, "INFO", message=f"串口已连接：{session.port_name} @ {session.baud}")
         self.apply_dtr_rts()
         self.update_connection_visuals()
@@ -2662,7 +2743,11 @@ class MainWindow(QMainWindow):
         session.rx_bytes += len(data)
         session.rx_packets += 1
         session.current_rx += len(data)
-        self.append_log(sid, "RX", data=data)
+        if is_utf16_like(data) or invalid_utf8_ratio(data) >= 0.18:
+            decoded = decode_serial_text(data)
+        else:
+            decoded = decode_utf8_stream(session.rx_text_decoder, data)
+        self.append_log(sid, "RX", data=data, message=decoded)
         self.curve_page.feed_serial("RX", data)
         self.packet_page.feed_serial("RX", data)
         if len(data) >= 5 and data[1] in range(1, 0x80):
@@ -2676,7 +2761,7 @@ class MainWindow(QMainWindow):
         session = self.sessions.get(sid)
         if not session or not session.connected or not self.is_demo_session(session):
             return
-        text = payload.decode("utf-8", errors="ignore").strip().upper()
+        text = decode_serial_text(payload).strip().upper()
         if text.startswith("AT+VER"):
             resp = b"SmartDevice v1.2.3\r\n"
         elif text.startswith("AT+TEMP"):
@@ -2709,7 +2794,9 @@ class MainWindow(QMainWindow):
         if not session:
             return
         level = "ERR" if direction == "ERR" else "INFO"
-        record = LogRecord(timestamp=now_str(), direction=direction, data=data, message=message, level=level, session_id=sid)
+        decoded_text = message if data and direction == "RX" else ""
+        display_message = "" if decoded_text else message
+        record = LogRecord(timestamp=now_str(), direction=direction, data=data, message=display_message, level=level, session_id=sid, decoded_text=decoded_text)
         session.log.append(record)
         if sid == self.active_session_id and not self.log_paused and self.record_matches(record):
             self.log_view.append(self.format_record_html(record))
@@ -2721,7 +2808,7 @@ class MainWindow(QMainWindow):
             return False
         key = self.search_edit.text().strip().lower() if hasattr(self, "search_edit") else ""
         if key:
-            target = f"{record.direction} {record.message} {bytes_to_hex(record.data)} {bytes_to_ascii(record.data)}".lower()
+            target = f"{record.direction} {record.message} {bytes_to_hex(record.data)} {bytes_to_log_text(record.data, decoded_text=record.decoded_text or None)}".lower()
             if key not in target:
                 return False
         return True
@@ -2738,7 +2825,7 @@ class MainWindow(QMainWindow):
         timestamp = f"<span style='color:{T.muted_2}'>{html.escape(record.timestamp)}</span> " if self.timestamp_check.isChecked() else ""
         tag = f"<span style='color:{color};font-weight:800'>{arrow} [{html.escape(record.direction)}]</span>"
         if record.data:
-            payload = bytes_to_hex(record.data, 220) if self.hex_display_check.isChecked() else bytes_to_ascii(record.data, 220)
+            payload = bytes_to_hex(record.data, 220) if self.hex_display_check.isChecked() else bytes_to_log_text(record.data, 220, record.decoded_text or None)
             if record.message and record.message not in {"Manual", "AT", "Firmware"}:
                 payload = f"{record.message}: {payload}"
         else:
